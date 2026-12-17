@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#0f172a">
 <meta name="description" content="Prisma Uno v3 - cartas estilo UNO, solo, dupla, pass-and-play e sala P2P com mão secreta.">
-<title>Prisma Uno • v3</title>
+<title>Prisma Uno • v3.1</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <style>
@@ -167,7 +167,7 @@ button.card.hint{transform:translateY(-17px) scale(1.08);z-index:40;box-shadow:0
 <header>
   <div class="logo">
     <div class="logo-badge">P</div>
-    <div><h1>Prisma Uno</h1><p>v3 • PWA + sala P2P</p></div>
+    <div><h1>Prisma Uno</h1><p>v3.1 • PWA + sala P2P</p></div>
   </div>
   <div class="hbtns">
     <button class="pill" id="coinPill" title="Abrir lojinha">🪙 <span id="coinCount">150</span></button>
@@ -239,6 +239,7 @@ button.card.hint{transform:translateY(-17px) scale(1.08);z-index:40;box-shadow:0
               <button class="btn" id="btnJoinRoom">Entrar</button>
             </div>
           </div>
+          <button class="btn hidden" id="btnRejoinRoom" style="width:100%">↩ Voltar para a sala e assumir meu lugar</button>
           <div id="p2pBox" class="glass hidden" style="border-radius:16px;padding:12px;display:flex;flex-direction:column;gap:10px">
             <div class="row" style="justify-content:space-between">
               <div><div class="muted" style="font-size:11px">Código da sala</div>
@@ -452,7 +453,7 @@ button.card.hint{transform:translateY(-17px) scale(1.08);z-index:40;box-shadow:0
       <li><b>7-0:</b> 7 troca sua mão com quem você escolher; 0 gira todas as mãos no sentido do jogo.</li>
       <li><b>Jump-In:</b> carta idêntica (mesma cor e valor) pode cortar a vez de qualquer um. Bots também cortam no Médio/Difícil.</li>
       <li><b>Última carta +2/+4:</b> a penalidade é aplicada antes de contar os pontos.</li>
-      <li><b>Sala P2P:</b> cada aparelho vê só a própria mão; o anfitrião valida tudo. Se um convidado cair, um bot assume o lugar até ele voltar com o mesmo código.</li>
+      <li><b>Sala P2P:</b> cada aparelho vê só a própria mão; o anfitrião valida tudo. Se alguém sair ou cair, um bot assume o lugar e a pessoa retoma ao voltar com o mesmo código (botão “Voltar para a sala”). Se o criador da sala sair ou cair, outro jogador assume como anfitrião e a partida continua do mesmo ponto — para isso a sala guarda uma cópia do estado nos aparelhos, mas a tela continua mostrando só a sua mão.</li>
     </ul>
     <button class="btn primary" data-close="rulesModal">Fechar</button>
   </div>
@@ -905,10 +906,19 @@ function showGame(){$('lobbyScreen').classList.add('hidden');$('gameScreen').cla
   $('roundBadge').textContent='Rodada '+roundNum;window.scrollTo({top:0});}
 function backToLobby(){
   clearAllTimers();closeAllModals();
-  if(transport==='guest')leaveRoom(false);
+  if(transport==='host'&&Object.keys(seatConns).length){
+    /* criador/anfitriao sai: outro assume e a partida continua */
+    leaveRoomWithTransfer(()=>resetToLobbyUI());
+    return;}
+  if(transport==='guest'){
+    intentionalLeave=true;leaveRoom(true);
+    toast('Você saiu — um bot assume seu lugar. Volte pelo botão “Voltar para a sala” para reassumir.','warn');}
+  else if(transport==='host')leaveRoom(true);
+  resetToLobbyUI();}
+function resetToLobbyUI(){
   game=null;view=null;transport='local';curtainFor=null;
   $('gameScreen').classList.add('hidden');$('lobbyScreen').classList.remove('hidden');
-  syncHeader();}
+  syncHeader();updateRejoinBtn();}
 
 /* depois de qualquer mudança de estado: renderiza, agenda bot/timer/cortina */
 function afterStateChange(first){
@@ -1409,6 +1419,8 @@ function openShop(){
    PeerJS/QR só carregam quando a sala é usada (solo = 0 CDN).
 ================================================================ */
 let peer=null,hostConn=null,roomCode='',lobbyPlayers=[],seatConns={},pendingJoin=null,joinTimeout=null;
+let hostSeat=0,lastSnapshot=null,migrating=false,intentionalLeave=false;
+let claimTimer=null,reconnectTimer=null,migrationDeadline=0;
 const myToken=(()=>{try{let t=localStorage.getItem('prisma_uno_token');
   if(!t){t=Math.random().toString(36).slice(2)+Date.now().toString(36);
     localStorage.setItem('prisma_uno_token',t);}return t;}catch{return 'tok'+Math.random();}})();
@@ -1433,18 +1445,32 @@ function showP2PBox(status){
 function renderLobbyPlayers(){
   const box=$('p2pPlayers');box.innerHTML='';
   lobbyPlayers.forEach(p=>{const chip=document.createElement('span');chip.className='chip';
-    chip.textContent=(p.avatar||'👤')+' '+p.name+(p.seat===0?' (anfitrião)':'')+(p.away?' — caiu 🤖':'');
+    chip.textContent=(p.avatar||'👤')+' '+p.name+(p.seat===hostSeat?' (anfitrião)':'')+(p.away?' — caiu 🤖':'');
     box.appendChild(chip);});}
-function lobbyPayload(){return{type:'lobby',
+function lobbyPayload(){return{type:'lobby',hostSeat,
   players:lobbyPlayers.map(p=>({seat:p.seat,name:p.name,avatar:p.avatar,away:!!p.away}))};}
+function makeSnapshot(){
+  return{game:game?JSON.parse(JSON.stringify(game)):null,
+    lobbyPlayers:JSON.parse(JSON.stringify(lobbyPlayers)),
+    mode,roundNum,startPlayer,teamScores:{...teamScores},hostSeat,
+    fillBots:$('fillBots')?$('fillBots').checked:true};}
+function sendSnapshot(){if(transport!=='host')return;
+  broadcast({type:'state-sync',snapshot:makeSnapshot()});}
+function saveLastRoom(){try{if(roomCode)localStorage.setItem('prisma_uno_last_room',roomCode);}catch{}
+  updateRejoinBtn();}
+function updateRejoinBtn(){const b=$('btnRejoinRoom');if(!b)return;
+  let code='';try{code=localStorage.getItem('prisma_uno_last_room')||'';}catch{}
+  const show=!!code&&transport==='local';
+  b.classList.toggle('hidden',!show);
+  if(show)b.textContent='↩ Voltar para a sala '+code+' e assumir meu lugar';}
 function broadcast(msg){Object.values(seatConns).forEach(c=>{try{if(c.open)c.send(msg);}catch{}});}
-function broadcastLobby(){broadcast(lobbyPayload());renderLobbyPlayers();}
+function broadcastLobby(){broadcast(lobbyPayload());renderLobbyPlayers();sendSnapshot();}
 
 async function createRoom(attempt){
   attempt=attempt||0;
   if(!(await ensurePeer()))return;
   leaveRoom(true);
-  transport='host';roomCode=genCode();mySeat=0;
+  transport='host';roomCode=genCode();mySeat=0;hostSeat=0;lastSnapshot=null;migrating=false;intentionalLeave=false;saveLastRoom();
   lobbyPlayers=[myLobbyEntry(0)];seatConns={};
   showP2PBox('Abrindo sala…');renderQR();
   peer=new Peer('prisma-uno-v3-'+roomCode);
@@ -1461,13 +1487,14 @@ function hostOnData(conn,data){
     const name=String(data.name||'Convidado').slice(0,16);
     const avatar=PRESET_AVATARS.includes(data.avatar)?data.avatar:'👤';
     /* reconexão: mesmo token retoma o lugar */
-    const existing=lobbyPlayers.find(p=>p.token===data.token&&p.seat!==0);
+    const existing=lobbyPlayers.find(p=>p.token===data.token&&p.seat!==hostSeat);
     if(existing){
       existing.name=name;existing.avatar=avatar;existing.away=false;
       seatConns[existing.seat]=conn;conn._seat=existing.seat;
       conn.send({...lobbyPayload(),type:'welcome',seat:existing.seat});
       if(game&&game.players[existing.seat]){
         game.players[existing.seat].botProxy=false;
+        game.players[existing.seat].remote=true;
         game.players[existing.seat].name=name;
         toast(name+' voltou para a mesa!','success');
         afterStateChange();}
@@ -1476,7 +1503,7 @@ function hostOnData(conn,data){
       setTimeout(()=>{try{conn.close();}catch{}},300);return;}
     if(lobbyPlayers.length>=4){conn.send({type:'reject',message:'Sala cheia (4 jogadores).'});
       setTimeout(()=>{try{conn.close();}catch{}},300);return;}
-    const seat=lobbyPlayers.length;
+    const seat=[0,1,2,3].find(i=>!lobbyPlayers.some(p=>p.seat===i));
     lobbyPlayers.push({seat,name,avatar,token:data.token,away:false});
     seatConns[seat]=conn;conn._seat=seat;
     conn.send({...lobbyPayload(),type:'welcome',seat});
@@ -1522,46 +1549,153 @@ function hostOnDisconnect(conn){
     toast(game.players[seat].name+' caiu — um bot assume até ele voltar.','warn');
     afterStateChange();
   }else{
-    lobbyPlayers=lobbyPlayers.filter(p=>p.seat!==seat);
-    lobbyPlayers.forEach((p,i)=>{p.seat=i;});
-    const remap={};Object.entries(seatConns).forEach(([s,c])=>{c._seat=lobbyPlayers.findIndex(p=>p.token===c._token);});
+    if(entry)entry.away=true;
+    toast((entry?entry.name:'Jogador')+' saiu — o lugar fica reservado para ele voltar.','warn');
     broadcastLobby();}
   renderLobbyPlayers();}
 
-async function joinRoom(code){
+async function joinRoom(code,opts){
+  opts=opts||{};
   code=String(code||$('joinCode').value||'').trim().toUpperCase();
   if(code.length<4||code.length>6){toast('Código inválido.','warn');return;}
   if(!(await ensurePeer()))return;
   leaveRoom(true);
-  transport='guest';roomCode=code;lobbyPlayers=[];
+  transport='guest';roomCode=code;lobbyPlayers=[];intentionalLeave=false;
+  migrating=!!opts.retry;
+  if(migrating)migrationDeadline=Date.now()+50000;
   showP2PBox('Conectando na sala '+code+'…');
   peer=new Peer();
-  joinTimeout=setTimeout(()=>{if(transport==='guest'&&!hostConn)
+  joinTimeout=setTimeout(()=>{if(transport==='guest'&&!migrating)
     showP2PBox('Não achei essa sala. Confira o código e se o anfitrião está com a sala aberta.');},12000);
-  peer.on('open',()=>{
-    hostConn=peer.connect('prisma-uno-v3-'+code,{reliable:true});
-    hostConn.on('open',()=>{
-      clearTimeout(joinTimeout);
-      const me=myLobbyEntry(0);
-      hostConn.send({type:'join',name:me.name,avatar:me.avatar,token:myToken});
-      showP2PBox('Conectado! Aguardando o anfitrião iniciar…');});
-    hostConn.on('data',guestOnData);
-    hostConn.on('close',()=>{
-      if(transport!=='guest')return;
-      toast('O anfitrião encerrou a sala.','error');
-      backToLobby();});
-    hostConn.on('error',()=>showP2PBox('Falha na conexão com a sala.'));});
+  peer.on('open',()=>attachGuestConn(peer.connect('prisma-uno-v3-'+code,{reliable:true})));
   peer.on('error',err=>{
-    clearTimeout(joinTimeout);
+    if(migrating&&Date.now()<migrationDeadline){scheduleReconnect();return;}
+    clearTimeout(joinTimeout);migrating=false;
     showP2PBox(err&&err.type==='peer-unavailable'
       ?'Sala não encontrada. Confira o código.'
       :'Erro de conexão ('+(err&&err.type||'rede')+').');});}
+function attachGuestConn(conn){
+  hostConn=conn;
+  conn.on('open',()=>{
+    clearTimeout(joinTimeout);
+    const me=myLobbyEntry(0);
+    conn.send({type:'join',name:me.name,avatar:me.avatar,token:myToken});
+    if(!migrating)showP2PBox('Conectado! Aguardando o anfitrião iniciar…');});
+  conn.on('data',guestOnData);
+  conn.on('close',()=>{
+    if(transport!=='guest'||intentionalLeave)return;
+    if(hostConn===conn)hostConn=null;
+    startHostMigration();});
+  conn.on('error',()=>{
+    if(transport!=='guest'||intentionalLeave)return;
+    if(migrating)scheduleReconnect();});}
+function scheduleReconnect(){
+  if(reconnectTimer||transport!=='guest')return;
+  reconnectTimer=setTimeout(()=>{reconnectTimer=null;tryReconnect();},2500);}
+function tryReconnect(){
+  if(transport!=='guest'||intentionalLeave)return;
+  if(Date.now()>migrationDeadline){
+    migrating=false;
+    toast('Não consegui voltar para a sala. Tente o botão “Voltar para a sala”.','error');
+    showP2PBox('A sala não respondeu. O anfitrião pode ter encerrado de vez.');
+    return;}
+  if(hostConn&&hostConn.open)return;
+  const connect=()=>{try{attachGuestConn(peer.connect('prisma-uno-v3-'+roomCode,{reliable:true}));}
+    catch{scheduleReconnect();}};
+  if(peer&&!peer.destroyed&&peer.open)connect();
+  else if(peer&&!peer.destroyed){peer.on('open',connect);}
+  else{peer=new Peer();
+    peer.on('open',connect);
+    peer.on('error',()=>{if(migrating)scheduleReconnect();});}
+  scheduleReconnect();}
+function startHostMigration(){
+  if(transport!=='guest'||intentionalLeave)return;
+  if(!migrating){
+    migrating=true;migrationDeadline=Date.now()+50000;
+    toast('O anfitrião caiu/saiu. Tentando reconectar — se ele não voltar, outro jogador assume a sala e a partida continua.','warn');
+    showP2PBox('Anfitrião caiu. Reconectando… outro jogador pode assumir a sala.');
+    /* eleicao deterministica: menor lugar entre os convidados assume primeiro */
+    const guestSeats=lobbyPlayers.map(p=>p.seat).filter(seat=>seat!==hostSeat).sort((a,b)=>a-b);
+    const rank=Math.max(0,guestSeats.indexOf(mySeat));
+    if(claimTimer)clearTimeout(claimTimer);
+    claimTimer=setTimeout(()=>{claimTimer=null;
+      if(transport==='guest'&&migrating&&lastSnapshot)promoteToHost('queda do anfitrião');
+    },3000+rank*9000);
+  }
+  scheduleReconnect();}
+function promoteToHost(reason){
+  if(transport==='host')return;
+  const snap=lastSnapshot;
+  if(!snap){toast('Sem cópia do estado para assumir a sala.','error');return;}
+  migrating=false;intentionalLeave=false;
+  if(claimTimer)clearTimeout(claimTimer);claimTimer=null;
+  if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
+  if(peer){try{peer.destroy();}catch{}peer=null;}
+  hostConn=null;seatConns={};
+  transport='host';hostSeat=mySeat;
+  mode=snap.mode||mode;roundNum=snap.roundNum||1;startPlayer=snap.startPlayer||0;
+  teamScores=snap.teamScores||{A:0,B:0};
+  lobbyPlayers=(snap.lobbyPlayers||[]).map(p=>({...p,away:p.seat!==mySeat}));
+  if(!lobbyPlayers.some(p=>p.seat===mySeat))
+    lobbyPlayers.push({...myLobbyEntry(mySeat),away:false});
+  game=snap.game?JSON.parse(JSON.stringify(snap.game)):null;
+  if(game)game.players.forEach((pl,i)=>{
+    if(pl.isBot)return;
+    if(i===mySeat){pl.remote=false;pl.botProxy=false;}
+    else{pl.remote=true;pl.botProxy=true;}});
+  if($('fillBots'))$('fillBots').checked=snap.fillBots!==false;
+  saveLastRoom();
+  showP2PBox('Você assumiu a sala ('+reason+'). Os outros estão reconectando…');
+  toast('Você assumiu a sala como anfitrião! A partida continua.','success');
+  claimRoomId(0);
+  if(game){showGame();afterStateChange();}
+  else{$('gameScreen').classList.add('hidden');$('lobbyScreen').classList.remove('hidden');
+    showP2PBox('Você assumiu a sala. Aguardando os outros voltarem para iniciar.');}}
+function claimRoomId(attempt){
+  peer=new Peer('prisma-uno-v3-'+roomCode);
+  peer.on('open',()=>{
+    showP2PBox(game?'Sala assumida! Quem voltar reassume o próprio lugar.'
+      :'Sala assumida! Você pode iniciar quando os outros voltarem.');
+    broadcastLobby();if(game)broadcastViews();});
+  peer.on('connection',conn=>{
+    conn.on('data',data=>hostOnData(conn,data));
+    conn.on('close',()=>hostOnDisconnect(conn));});
+  peer.on('error',err=>{
+    if(transport!=='host')return;
+    if(err&&err.type==='unavailable-id'&&attempt<20){
+      setTimeout(()=>{if(transport==='host')claimRoomId(attempt+1);},2000);return;}
+    showP2PBox('Erro ao assumir a sala ('+(err&&err.type||'rede')+').');});}
+function leaveRoomWithTransfer(done){
+  const guests=Object.keys(seatConns).map(Number).sort((a,b)=>a-b);
+  if(transport!=='host'||!guests.length){leaveRoom(false);if(done)done();return;}
+  const successor=guests[0];
+  const snap=makeSnapshot();
+  Object.entries(seatConns).forEach(([seat,conn])=>{
+    try{conn.send(Number(seat)===successor
+      ?{type:'host-transfer',snapshot:snap,successorSeat:successor}
+      :{type:'host-changing',successorSeat:successor});}catch{}});
+  toast('Você saiu — '+((lobbyPlayers.find(p=>p.seat===successor)||{}).name||'outro jogador')+
+    ' assumiu a sala e a partida continua. Você pode voltar e reassumir seu lugar.','success');
+  setTimeout(()=>{leaveRoom(true);if(done)done();},700);}
 function guestOnData(data){
   if(!data||typeof data!=='object')return;
   if(data.type==='welcome'){mySeat=data.seat;lobbyPlayers=data.players||[];
-    showP2PBox('Você está na sala! Aguardando o anfitrião iniciar…');return;}
-  if(data.type==='lobby'){lobbyPlayers=data.players||[];renderLobbyPlayers();return;}
-  if(data.type==='reject'){toast(data.message,'error');leaveRoom(false);return;}
+    hostSeat=data.hostSeat!=null?data.hostSeat:hostSeat;
+    migrating=false;intentionalLeave=false;
+    if(claimTimer)clearTimeout(claimTimer);claimTimer=null;
+    if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
+    saveLastRoom();
+    showP2PBox(view?'Você voltou e reassumiu seu lugar!':'Você está na sala! Aguardando o anfitrião iniciar…');
+    return;}
+  if(data.type==='lobby'){lobbyPlayers=data.players||[];
+    if(data.hostSeat!=null)hostSeat=data.hostSeat;renderLobbyPlayers();return;}
+  if(data.type==='state-sync'){lastSnapshot=data.snapshot;
+    try{localStorage.setItem('prisma_uno_snapshot',JSON.stringify(data.snapshot));}catch{}
+    return;}
+  if(data.type==='host-transfer'){lastSnapshot=data.snapshot;
+    setTimeout(()=>promoteToHost('saída do anfitrião'),450);return;}
+  if(data.type==='host-changing'){startHostMigration();return;}
+  if(data.type==='reject'){migrating=false;toast(data.message,'error');leaveRoom(false);return;}
   if(data.type==='error'){toast(data.message,'warn');return;}
   if(data.type==='sticker'){showSticker(data.seat,data.text);return;}
   if(data.type==='view'){
@@ -1606,7 +1740,8 @@ function makeView(seat){
 function broadcastViews(){
   if(transport!=='host'||!game)return;
   Object.entries(seatConns).forEach(([seat,conn])=>{
-    try{if(conn.open)conn.send({type:'view',seat:Number(seat),view:makeView(Number(seat))});}catch{}});}
+    try{if(conn.open)conn.send({type:'view',seat:Number(seat),view:makeView(Number(seat))});}catch{}});
+  sendSnapshot();}
 function hostStartMatch(resetChampionship){
   clearAllTimers();closeAllModals();
   if(resetChampionship||!game){roundNum=1;startPlayer=0;teamScores={A:0,B:0};}
@@ -1615,9 +1750,10 @@ function hostStartMatch(resetChampionship){
   if(game&&!resetChampionship){
     players=game.players.map(p=>({...p,hand:[],saidUno:false}));
   }else{
-    players=lobbyPlayers.map((p,i)=>({name:p.name,avatarType:i===0?userData.avatarType:'emoji',
-      avatarValue:i===0?userData.avatarValue:p.avatar,isBot:false,botProxy:!!p.away,
-      remote:i!==0,team:duo?(i%2===0?'A':'B'):null,hand:[],saidUno:false,score:0}));
+    players=lobbyPlayers.slice().sort((a,b)=>a.seat-b.seat)
+      .map(p=>({name:p.name,avatarType:p.seat===mySeat?userData.avatarType:'emoji',
+      avatarValue:p.seat===mySeat?userData.avatarValue:p.avatar,isBot:false,botProxy:!!p.away,
+      remote:p.seat!==mySeat,team:duo?(p.seat%2===0?'A':'B'):null,hand:[],saidUno:false,score:0}));
     if($('fillBots').checked||players.length<2){
       let bi=0;
       while(players.length<4){const i=players.length;
@@ -1627,15 +1763,19 @@ function hostStartMatch(resetChampionship){
     if(duo&&players.length!==4)players.forEach((p,i)=>p.team=i%2===0?'A':'B');}
   game=newRound(players,{...userData.rules},userData.diff,
     {startPlayer:startPlayer%players.length,round:roundNum,isDuo:duo&&players.length===4,teamScores});
-  mySeat=0;hintUsedTurn=false;hintCardId=null;lastTopId=null;
+  hintUsedTurn=false;hintCardId=null;lastTopId=null;
   showGame();afterStateChange(true);
   toast('Mesa P2P iniciada! 🃏');}
 function leaveRoom(silent){
   if(joinTimeout)clearTimeout(joinTimeout);
+  if(claimTimer)clearTimeout(claimTimer);claimTimer=null;
+  if(reconnectTimer)clearTimeout(reconnectTimer);reconnectTimer=null;
+  migrating=false;
   if(peer){try{peer.destroy();}catch{}peer=null;}
   hostConn=null;seatConns={};lobbyPlayers=[];roomCode='';
   if(transport!=='local')transport='local';
   $('p2pBox').classList.add('hidden');$('qrBox').classList.add('hidden');
+  updateRejoinBtn();
   if(!silent)toast('Você saiu da sala.');}
 async function renderQR(){
   const box=$('qrBox');box.innerHTML='';
@@ -1751,7 +1891,16 @@ document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',
 $('btnCreateRoom').addEventListener('click',()=>createRoom(0));
 $('btnJoinRoom').addEventListener('click',()=>joinRoom());
 $('joinCode').addEventListener('keydown',e=>{if(e.key==='Enter')joinRoom();});
-$('btnLeaveRoom').addEventListener('click',()=>{leaveRoom(false);backToLobby();});
+$('btnLeaveRoom').addEventListener('click',()=>backToLobby());
+$('btnRejoinRoom').addEventListener('click',()=>{
+  let code='';try{code=localStorage.getItem('prisma_uno_last_room')||'';}catch{}
+  if(!code)return;
+  try{const snap=JSON.parse(localStorage.getItem('prisma_uno_snapshot')||'null');
+    if(snap){lastSnapshot=snap;hostSeat=snap.hostSeat||0;
+      lobbyPlayers=snap.lobbyPlayers||[];
+      const me=lobbyPlayers.find(pl=>pl.token===myToken);
+      if(me)mySeat=me.seat;}}catch{}
+  joinRoom(code,{retry:true});});
 $('btnStartP2P').addEventListener('click',()=>{
   if(mode.startsWith('passplay')){mode='solo4';userData.mode=mode;saveData();applySettingsUI();
     toast('Na sala P2P o modo local vira mesa online.');}
@@ -1768,12 +1917,12 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state())r
 
 /* ---------- início ---------- */
 document.documentElement.dataset.theme=userData.theme||'prisma';
-applySettingsUI();syncHeader();
+applySettingsUI();syncHeader();updateRejoinBtn();
 document.querySelectorAll('[data-theme-btn]').forEach(b=>
   b.classList.toggle('sel',b.dataset.themeBtn===userData.theme));
 const salaParam=new URLSearchParams(location.search).get('sala');
 if(salaParam){$('joinCode').value=salaParam.toUpperCase();
-  if(userData.name)setTimeout(()=>joinRoom(salaParam),500);
+  if(userData.name)setTimeout(()=>joinRoom(salaParam,{retry:true}),500);
   else pendingJoin=salaParam;}
 if(!userData.name)openProfile(true);
 if('serviceWorker' in navigator&&/index\.html$|\/$/.test(location.pathname))

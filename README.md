@@ -1,4 +1,4 @@
-# Prisma Uno v3
+# Prisma Uno v3.1
 
 Jogo de cartas estilo UNO em PWA, 100% client-side, publicado no GitHub Pages:
 **https://ederdandan.github.io/prisma-uno/**
@@ -9,8 +9,11 @@ Jogo de cartas estilo UNO em PWA, 100% client-side, publicado no GitHub Pages:
 - **Dupla 2v2** com pontuação por equipe
 - **Local 2P/4P** pass-and-play com cortina de privacidade
 - **Sala P2P** para 2–4 pessoas (completa com bots se quiser): cada aparelho
-  vê só a própria mão, o anfitrião valida as jogadas. Quem cai vira bot até
-  voltar com o mesmo código; se o anfitrião sair, a sala encerra.
+  vê só a própria mão, o anfitrião valida as jogadas. Quem sai ou cai vira
+  bot e reassume o lugar ao voltar (botão “Voltar para a sala”, mesmo código).
+  Se o criador/anfitrião sair ou cair, outro jogador assume como anfitrião
+  (eleição pelo menor lugar, com reconexão automática dos demais) e a partida
+  continua do mesmo ponto; o antigo anfitrião pode voltar e reassumir o lugar.
 
 ## Regras configuráveis
 
@@ -30,4 +33,6 @@ node tests/test-harness.js
 
 Roda 34 partidas variadas (motor: solo/dupla/local, 3 dificuldades, 4
 conjuntos de regras; online simulado: 2–4 humanos com/sem bots, mão secreta,
-queda e retorno) mais regressões dos bugs da v2.
+queda e retorno) mais regressões dos bugs da v2 e um teste de migração com
+rede Peer falsa entre 3 aparelhos: convidado cai e volta, anfitrião cai e
+outro assume, antigo anfitrião volta e reassume, e transferência voluntária.

@@ -18,24 +18,34 @@ class El{
   addEventListener(){}setAttribute(){}scrollIntoView(){}remove(){if(this._parent){const i=this._parent.children.indexOf(this);if(i>=0)this._parent.children.splice(i,1);}}select(){}
   querySelector(){return null}querySelectorAll(){return[]}
 }
-function makeCtx(){
+function makeCtx(opts){
+  opts=opts||{};
   const els={};
   const document={getElementById:id=>els[id]||(els[id]=new El()),createElement:t=>new El(t),
     querySelectorAll:()=>[],querySelector:()=>null,addEventListener:()=>{},
     body:new El('body'),documentElement:new El('html'),hidden:false};
-  const store={prisma_uno_v3_save:JSON.stringify({name:'Eder',coins:500})};
+  const store={prisma_uno_v3_save:JSON.stringify({name:opts.name||'Eder',coins:500})};
+  if(opts.token)store.prisma_uno_token=opts.token;
   let timerSeq=0;const intervals={};
   const sandbox={document,console,URLSearchParams,
-    setTimeout:(fn)=>{fn();return ++timerSeq;},clearTimeout:()=>{},
-    setInterval:(fn,ms)=>{intervals[++timerSeq]=fn;return timerSeq;},clearInterval:id=>delete intervals[id],
+    setTimeout:opts.real?setTimeout:(fn)=>{fn();return ++timerSeq;},
+    clearTimeout:opts.real?clearTimeout:()=>{},
+    setInterval:opts.real?setInterval:(fn,ms)=>{intervals[++timerSeq]=fn;return timerSeq;},
+    clearInterval:opts.real?clearInterval:id=>delete intervals[id],
     localStorage:{getItem:k=>store[k]||null,setItem:(k,v)=>store[k]=v},
     location:{search:'',origin:'https://exemplo.test',pathname:'/prisma-uno-v3-simulador.html'},
     navigator:{},scrollTo:()=>{}};
   sandbox.window=sandbox;sandbox.globalThis=sandbox;
+  if(opts.peer)sandbox.Peer=opts.peer;
   vm.createContext(sandbox);
   const expose=`;globalThis.__api={buildDeck,newRound,applyPlay,applyDraw,applyPass,resolveChallenge,
     applyCallUno,applyCatchUno,isPlayable,botChooseCard,botSwapTarget,botChallengeDecision,botForgetsUno,
-    cardPoints,hintFor,esc,afterStateChange,hostOnData,hostOnDisconnect,hostStartMatch,makeView,doPlay,topCard,pickColor,
+    cardPoints,hintFor,esc,afterStateChange,hostOnData,hostOnDisconnect,hostStartMatch,makeView,doPlay,humanDraw,humanPass,topCard,pickColor,
+    createRoom,joinRoom,sendIntent,promoteToHost,startHostMigration,leaveRoomWithTransfer,makeSnapshot,backToLobby,
+    get peer(){return peer},get view(){return view},get mySeat(){return mySeat},set mySeat(v){mySeat=v},
+    get roomCode(){return roomCode},get hostSeat(){return hostSeat},set hostSeat(v){hostSeat=v},
+    get lastSnapshot(){return lastSnapshot},set lastSnapshot(v){lastSnapshot=v},
+    get migrating(){return migrating},
     get game(){return game},set game(v){game=v},
     get transport(){return transport},set transport(v){transport=v},
     get lobbyPlayers(){return lobbyPlayers},set lobbyPlayers(v){lobbyPlayers=v},
@@ -330,6 +340,130 @@ const p2pResults=[
 ];
 p2pResults.forEach(r=>assert(r.finished,'P2P terminou: '+JSON.stringify(r)));
 
+/* ===== 4) migracao de anfitriao com rede Peer falsa (varios aparelhos) ===== */
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function waitFor(fn,what,timeout=12000){const t0=Date.now();
+  while(Date.now()-t0<timeout){if(fn())return true;await sleep(60);}
+  throw new Error('timeout esperando: '+what);}
+function makeFakeNetwork(){
+  const registry=new Map();
+  class FakeConn{
+    constructor(peer){this.peer=peer;this.open=false;this.handlers={};this.other=null;}
+    on(ev,fn){(this.handlers[ev]=this.handlers[ev]||[]).push(fn);}
+    emit(ev,arg){(this.handlers[ev]||[]).slice().forEach(fn=>fn(arg));}
+    send(data){if(!this.open||!this.other)return;
+      const copy=JSON.parse(JSON.stringify(data));
+      setTimeout(()=>{if(this.other&&this.other.open)this.other.emit('data',copy);},0);}
+    close(){if(!this.open&&this._closed)return;this._closed=true;
+      const other=this.other;this.open=false;
+      setTimeout(()=>this.emit('close'),0);
+      if(other&&other.open){other.open=false;setTimeout(()=>other.emit('close'),0);}}}
+  class FakePeer{
+    constructor(id){this.id=id||('rand'+Math.random().toString(36).slice(2));
+      this.handlers={};this.conns=[];this.destroyed=false;this.open=false;
+      if(id&&registry.has(id)){setTimeout(()=>this.emit('error',{type:'unavailable-id'}),0);}
+      else{if(id)registry.set(id,this);
+        setTimeout(()=>{if(!this.destroyed){this.open=true;this.emit('open',this.id);}},0);}}
+    on(ev,fn){(this.handlers[ev]=this.handlers[ev]||[]).push(fn);}
+    emit(ev,arg){(this.handlers[ev]||[]).slice().forEach(fn=>fn(arg));}
+    connect(targetId){const client=new FakeConn(this);this.conns.push(client);
+      const target=registry.get(targetId);
+      if(!target||target.destroyed){
+        setTimeout(()=>this.emit('error',{type:'peer-unavailable'}),0);
+        return client;}
+      const server=new FakeConn(target);target.conns.push(server);
+      client.other=server;server.other=client;
+      setTimeout(()=>{target.emit('connection',server);
+        client.open=true;server.open=true;
+        client.emit('open');server.emit('open');},0);
+      return client;}
+    destroy(){this.destroyed=true;this.open=false;
+      if(registry.get(this.id)===this)registry.delete(this.id);
+      this.conns.slice().forEach(c=>c.close());}}
+  return{FakePeer,registry};}
+async function migrationTest(){
+  const net=makeFakeNetwork();
+  const mk=(name,token)=>makeCtx({real:true,peer:net.FakePeer,name,token}).api;
+  const host=mk('Criador','tok-criador');
+  const g1=mk('Ana','tok-ana');
+  let g2=mk('Beto','tok-beto');
+  [host,g1,g2].forEach(a=>{a.userData.fast=true;a.mode='solo4';});
+  await host.createRoom();
+  await waitFor(()=>host.roomCode,'sala criada');
+  const code=host.roomCode;
+  await g1.joinRoom(code);await g2.joinRoom(code);
+  await waitFor(()=>g1.mySeat===1&&g2.mySeat===2,'convidados entraram');
+  host.hostStartMatch(true);
+  await waitFor(()=>g1.lastSnapshot&&g1.lastSnapshot.game&&g2.view,'partida sincronizada');
+  const drive=async(getHost,ctxs,maxSteps)=>{
+    let steps=0;
+    while(steps<maxSteps){steps++;
+      const h=getHost();const g=h.game;
+      if(!g||g.over)break;
+      if(g.phase==='challenge'){
+        const t=g.challenge.targetIdx;const ctx=ctxs[t];
+        if(ctx&&ctx!==h&&!g.players[t].botProxy)ctx.sendIntent({action:'challenge',decision:true});
+        await sleep(90);continue;}
+      const cur=g.current;const pl=g.players[cur];
+      if(pl.isBot||pl.botProxy){await sleep(90);continue;}
+      const ctx=ctxs[cur];if(!ctx){await sleep(90);continue;}
+      const card=h.botChooseCard(g,cur);
+      if(!card){
+        if(ctx===h)h.humanDraw();else ctx.sendIntent({action:'draw'});
+        await sleep(90);
+        const g2state=getHost().game;
+        if(g2state&&!g2state.over&&g2state.current===cur&&g2state.drewCardId){
+          const drawn=g2state.players[cur].hand.find(c=>c.id===g2state.drewCardId);
+          if(drawn&&h.isPlayable(g2state,drawn)){
+            const intent={action:'play',cardId:drawn.id,
+              color:drawn.color==='wild'?h.pickColor(g2state.players[cur].hand):null,
+              swapTarget:g2state.rules.rule70&&drawn.value==='7'?h.botSwapTarget(g2state,cur):null};
+            if(ctx===h)h.applyPlay(g2state,cur,intent.cardId,intent.color,intent.swapTarget),h.afterStateChange();
+            else ctx.sendIntent(intent);}
+          else if(ctx===h)h.humanPass();else ctx.sendIntent({action:'pass'});}
+        await sleep(90);continue;}
+      const intent={action:'play',cardId:card.id,
+        color:card.color==='wild'?h.pickColor(pl.hand):null,
+        swapTarget:g.rules.rule70&&card.value==='7'?h.botSwapTarget(g,cur):null};
+      if(ctx===h){const r=h.applyPlay(g,cur,intent.cardId,intent.color,intent.swapTarget);
+        assert(r.ok,'host joga '+JSON.stringify(r));h.afterStateChange();}
+      else ctx.sendIntent(intent);
+      await sleep(90);}
+    return steps;};
+  await drive(()=>host,[host,g1,g2],14);
+  /* Beto cai (internet) -> bot assume; Beto volta (reload) -> reassume */
+  g2.peer.destroy();
+  await waitFor(()=>host.game.players[2].botProxy===true,'bot assumiu lugar do Beto');
+  const handBefore=host.game.players[2].hand.map(c=>c.id).join(',');
+  g2=mk('Beto','tok-beto');g2.userData.fast=true;g2.mode='solo4';
+  await g2.joinRoom(code,{retry:true});
+  await waitFor(()=>g2.mySeat===2&&host.game.players[2].botProxy===false,'Beto reassumiu');
+  assert(host.game.players[2].hand.map(c=>c.id).join(',')===handBefore,'mesma mao ao voltar');
+  await drive(()=>host,[host,g1,g2],8);
+  /* Criador cai de repente -> Ana assume, Beto reconecta, partida continua */
+  const stateBefore=JSON.stringify(host.game.players.map(p=>p.hand.length))+'|'+host.game.current;
+  host.peer.destroy();
+  await waitFor(()=>g1.transport==='host','Ana assumiu a sala',15000);
+  await waitFor(()=>g2.hostSeat===1&&g1.game.players[2].botProxy===false,'Beto reconectou no novo anfitriao',15000);
+  assert(g1.game,'novo anfitriao tem o estado');
+  assert(g1.game.players[0].botProxy===true,'lugar do criador virou bot');
+  const stepsAfter=await drive(()=>g1,[null,g1,g2],16);
+  /* Criador volta -> reassume o lugar 0 como jogador */
+  const hostBack=mk('Criador','tok-criador');hostBack.userData.fast=true;hostBack.mode='solo4';
+  await hostBack.joinRoom(code,{retry:true});
+  await waitFor(()=>hostBack.mySeat===0&&g1.game.players[0].botProxy===false,'criador reassumiu o lugar',15000);
+  await drive(()=>g1,[hostBack,g1,g2],10);
+  /* Ana (anfitria atual) sai de proposito -> transfere para o menor lugar conectado */
+  g1.leaveRoomWithTransfer(()=>{});
+  await waitFor(()=>hostBack.transport==='host'||g2.transport==='host','transferencia voluntaria',15000);
+  const newHost=hostBack.transport==='host'?hostBack:g2;
+  await waitFor(()=>newHost.game&&newHost.game.players[1].botProxy===true,'lugar da Ana virou bot',15000);
+  const finalSteps=await drive(()=>newHost,[hostBack,null,g2],14);
+  return{code,stateBefore,stepsAfter,finalSteps,
+    newHostSeat:newHost.mySeat,gameContinues:!!newHost.game,
+    anaBotProxy:newHost.game.players[1].botProxy};}
+
+migrationTest().then(migration=>{
 console.log(JSON.stringify({
   engineMatches:engineResults.length,
   engineFinished:engineResults.filter(r=>r.finished).length,
@@ -341,4 +475,7 @@ console.log(JSON.stringify({
   detail:engineResults,
   regressions:reg,
   p2p:p2pResults,
+  migration,
 },null,1));
+process.exit(0);
+}).catch(e=>{console.error('MIGRATION FAIL',e);process.exit(1);});
